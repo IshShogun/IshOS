@@ -86,8 +86,7 @@ void bb_instance_init(struct limine_memmap_response *memmap){
 }
 
 uint64_t bb_alloc(uint64_t size){
-	//so here what i want to do is ONLY split the block. 
-	uint64_t order = log2(size);
+	uint64_t order = (log2(size) + 1) >> 12U;
 	
 	if(order > MAX_BB_ORDER)
 		panic("tf why is your memory alloc request so big");
@@ -106,11 +105,12 @@ uint64_t bb_alloc(uint64_t size){
 			c_order++;
 		}
 
-		if(list_head_empty(&area->free_list))
+		if(list_head_empty(&h_area->free_list))
 				panic("mem alloc error: no area found");
 	
 		//split this up
 		page_t *base_page = get_page_struct_from_list_head(h_area->free_list.next);
+		list_head_remove(&base_page->siblings);
 		page_t *page = base_page;
 		while(page < base_page + (1 << c_order)){
 			page->order = order;
@@ -122,6 +122,7 @@ uint64_t bb_alloc(uint64_t size){
 	}
 
 	page_t *page = get_page_struct_from_list_head(area->free_list.next);
+	page->flags &= ~FREE_FLAG;
 	list_head_remove(area->free_list.next);
 	area->n_free--;
 	return TO_HHDM(get_phys_addr_from_page_struct(page));
@@ -131,21 +132,32 @@ uint64_t bb_alloc(uint64_t size){
 void bb_free(uint64_t vaddress){
 	//coalese blocks with buddies if applicable
 	page_t *base_page = pfndb.base_page + (FROM_HHDM(vaddress) >> 12U);
-	//get the order from here now i need to check if they coalese...
+	//xor here flips the pfn order bit. if it was 1 -> 0, and 0->1 so it finds teh buddy. --> would like to merge until no buddy is free.
+	uint64_t c_order = base_page->order;
 	page_t *page = base_page;
-	while(page <= pfndb.base_page + pfndb.total_pages){
-		page = page + (1 << base_page->order);		
-		if(page->order == base_page->order && page->flags & FREE_FLAG && page->flags & ROOT_FLAG){
-			//this doesnt remove the flag?
-			page->flags = page->flags &= ~ROOT_FLAG;	
-			base_page->order++;
+	while(c_order <= MAX_BB_ORDER){
+		uint64_t pfn = (page - pfndb.base_page);
+		uint64_t buddy_pfn = pfn ^ (1 << c_order);
+
+		page_t *buddy_page = pfndb.base_page + buddy_pfn;
+		if(buddy_page->order == c_order && buddy_page->flags & FREE_FLAG && buddy_page->flags & ROOT_FLAG){
+			buddy_page->flags &= ~ROOT_FLAG;
+			page->flags &= ~ROOT_FLAG;
+
 			list_head_remove(&page->siblings);
-		} else {
-			break;
+			list_head_remove(&buddy_page->siblings);
+			//is buddy page free and root? if so coalese
+			page = pfndb.base_page + min(pfn, buddy_pfn);
+			c_order++;
+			continue;
 		}
+		break;
 	}
 
-	bb_area_t *area = &buddy_instance.free_area[base_page->order];
-	list_head_insert_after(&base_page->siblings, &area->free_list);
+	page->flags |= ROOT_FLAG;
+	page->flags |= FREE_FLAG;
+	page->order = c_order;
+	bb_area_t *area = &buddy_instance.free_area[c_order];
+	list_head_insert_after(&page->siblings, &area->free_list);
 	area->n_free++;
 }
