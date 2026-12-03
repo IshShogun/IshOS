@@ -8,6 +8,7 @@
 #include <descriptor_tables/idt.h>
 #include <utils/limine.h>
 #include <mem/paging.h>
+#include <mem/mm.h>
 #include <mem/alloc/buddy.h>
 #include <panic.h>
 
@@ -93,11 +94,18 @@ void kmain(void) {
 	// asm volatile("int3");
 	paging_init();
 
-	bb_instance_init();
+	mm_init();
+
 	uint64_t address = bb_alloc(sizeof(uint64_t));
 	log_debug("hhdm offset: 0x%lx", hhdm_request.response->offset);
 	log_debug("got address 0x%016lx from alloc", address);
 	bb_free(address);
+
+	void* addy = kmalloc(sizeof(char));
+	log_debug("kmalloc address: 0x%016lx", addy);
+
+
+
 
 	// We're done, just hang...
 	hcf();

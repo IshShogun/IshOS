@@ -27,7 +27,7 @@ typedef struct pfndb {
 extern pfndb_t pfndb;
 void pfndb_init(struct limine_memmap_response *memmap);
 
-static inline page_t *get_page_struct_from_list_head(list_head_t *entry)
+static inline page_t* get_page_struct_from_list_head(list_head_t *entry)
 {
     return list_entry(entry, page_t, siblings);
 }

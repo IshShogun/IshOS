@@ -20,4 +20,4 @@ typedef struct slab {
 } slab_t;
 
 void slab_init();
-
+void* kmalloc(uint64_t size);

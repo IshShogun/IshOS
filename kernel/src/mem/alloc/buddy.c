@@ -33,6 +33,7 @@ uint64_t init_bb_range(uint64_t pfn, uint64_t order, struct limine_memmap_respon
 			page->order = 0;
 			page->flags = ROOT_FLAG | FREE_FLAG;
 			list_head_insert_after(&page->siblings, &buddy_instance.free_area[0].free_list);
+			buddy_instance.free_area[0].n_free++;
 		}
 
 		uint64_t n_pages_for_buddy = pfndb.total_pages * sizeof(page_t) >> 12U;
@@ -49,6 +50,7 @@ uint64_t init_bb_range(uint64_t pfn, uint64_t order, struct limine_memmap_respon
 	page->order = order;
 	page->flags = ROOT_FLAG | FREE_FLAG;
 	list_head_insert_after(&page->siblings, &buddy_instance.free_area[order].free_list);
+	buddy_instance.free_area[order].n_free++;
 	
 	return (1 << order);
 }
@@ -83,161 +85,67 @@ void bb_instance_init(struct limine_memmap_response *memmap){
 	log_debug("buddy initalised");
 }
 
-
-void map_to_free_pages(uint64_t start, uint64_t end){
-	bb_area_t *area = &buddy_instance.free_area[0];
-	uint64_t addr = start;
-	while(addr < end){
-		uint64_t pfn = addr >> 12U;
-		page_t *page = pfndb.base_page + pfn;
-		page->order = 0;
-		page->flags = ROOT_FLAG | FREE_FLAG;
-		list_head_insert_after(&page->siblings, &area->free_list);
-		
-		addr += PAGE_SIZE;
-	}
-}
-
-
-uint64_t bb_block_decompose(uint64_t current_order, uint64_t target_order, bb_area_t *area){
-	if(area->n_free == 0)
-		return 0;
-
-	//find nearest aligned block with target_order in block
-	uint64_t counter = 0;
-	page_t *page = get_page_struct_from_list_head(area->free_list.next);
-	while(counter < area->n_free){
-		uint64_t base = get_phys_addr_from_page_struct(page);
-		uint64_t end = base + (1 << current_order) * PAGE_SIZE;
-
-		uint64_t remainder = base % (1 << target_order) * PAGE_SIZE;
-		uint64_t aligned = base + (1 << target_order) * PAGE_SIZE - remainder;
-
-		if(aligned + (1 << target_order) * PAGE_SIZE > end){
-			page = get_page_struct_from_list_head(page->siblings.next);	
-			counter++;
-			continue;
-		}
-
-		page = (page_t*) TO_HHDM(aligned);
-		page->order = target_order;
-		page->flags = ROOT_FLAG | FREE_FLAG;
-		list_head_insert_after(&page->siblings, &buddy_instance.free_area[target_order].free_list);
-		map_to_free_pages(base, aligned);
-		map_to_free_pages(aligned + (1 << target_order) * PAGE_SIZE, end);
-		
-		return aligned;
-	}
-
-	return 0;
-}
-
-
-uint64_t bb_block_compose(uint64_t current_order, uint64_t target_order, bb_area_t *area){
-	uint64_t required_blocks = 1 << (target_order - current_order);
-	if(required_blocks > area->n_free)
-		return 0;
-
-	//set base and end -> needed for block. base is target aligned
-	list_head_t *entry = &area->free_list;
-	uint64_t end, aligned, n_blocks = 0;
-	uint64_t base = get_phys_addr_from_page_struct(get_page_struct_from_list_head(entry->next));
-
-	//find contingous range of blocks that fit target order
-	while(list_head_empty(entry->next) && n_blocks < required_blocks){
-		entry = entry->next;
-		page_t *page = get_page_struct_from_list_head(entry);
-		if(n_blocks == 0){
-			uint64_t remainder = base % (1 << target_order);
-			aligned = base + (1 << target_order) - remainder;
-		} 
-
-		uint64_t next = aligned * n_blocks * (1 << current_order) * PAGE_SIZE;
-		end = get_phys_addr_from_page_struct(page) + (1 << current_order) * PAGE_SIZE;
-
-		if(next >= end){
-			base = get_phys_addr_from_page_struct(get_page_struct_from_list_head(entry->next));
-			n_blocks = 0;
-			continue;
-		}
-
-		n_blocks++;
-	}
-
-	if(n_blocks < required_blocks){
-		log_debug("not able to compose blocks for order: %i, from order: %i", target_order, current_order);
-		return 0;
-	}
-
-
-	page_t *page = pfndb.base_page + (base >> 12U);
-	//TODO: defo need a list_head empty check here - a whole loop most likely
-	for(int i = 0; i < required_blocks; i++){
-		list_head_t *entry = &page->siblings;
-		list_head_remove(entry);
-		page = get_page_struct_from_list_head(entry->next);
-		page->flags = 0;
-	}
-
-	int pfn = aligned >> 12U;
-	page_t *aligned_page = pfndb.base_page + pfn;
-	aligned_page->order = target_order;
-	aligned_page->flags = ~FREE_FLAG | ROOT_FLAG;
-	list_head_insert_after(&aligned_page->siblings, &buddy_instance.free_area[target_order].free_list);
-	map_to_free_pages(base, aligned);
-	map_to_free_pages(aligned + (1 << target_order) * PAGE_SIZE, end);
-	return aligned;
-}
-
 uint64_t bb_alloc(uint64_t size){
-	//this is the log in terms of page frames
-	uint64_t order = log2(size >> 12U);
-	log_debug("order: %i", order);
+	//so here what i want to do is ONLY split the block. 
+	uint64_t order = log2(size);
+	
 	if(order > MAX_BB_ORDER)
-		order = MAX_BB_ORDER;
+		panic("tf why is your memory alloc request so big");
 
-	log_debug("order: %i", order);
 	bb_area_t *area = &buddy_instance.free_area[order];
-	//more readable and checks for list_head null bugs too.
-	uint64_t alloc_address = 0;
 	if(list_head_empty(&area->free_list)){
-		for(int i = MAX_BB_ORDER; i >= 0; i--){
-			bb_area_t *area = &buddy_instance.free_area[i];
-			if(list_head_empty(&area->free_list))
-				continue;
-			
-			if(i > order){
-				alloc_address = bb_block_compose(i, order, area);
-			}	else {
-				alloc_address = bb_block_decompose(i, order, area);
-			}
+		//split bigger block if available
+		uint64_t c_order = order + 1;
+		bb_area_t *h_area;
+		while(c_order <= MAX_BB_ORDER){
+			//chekc if htey have somehting free
+			h_area = &buddy_instance.free_area[c_order];
+			if(!list_head_empty(&area->free_list))
+				break;
 
-			log_debug("alloc_address: 0x%016lx", alloc_address);
-			if(alloc_address != 0)
-				return TO_HHDM(alloc_address);
-
+			c_order++;
 		}
 
-		panic("not enough memory");
+		if(list_head_empty(&area->free_list))
+				panic("mem alloc error: no area found");
+	
+		//split this up
+		page_t *base_page = get_page_struct_from_list_head(h_area->free_list.next);
+		page_t *page = base_page;
+		while(page < base_page + (1 << c_order)){
+			page->order = order;
+			page->flags = FREE_FLAG | ROOT_FLAG;
+			list_head_insert_after(&page->siblings,&area->free_list);
+			area->n_free++;
+			page += (1 << order);
+		} 
 	}
 
+	page_t *page = get_page_struct_from_list_head(area->free_list.next);
 	list_head_remove(area->free_list.next);
-	alloc_address = get_phys_addr_from_page_struct(get_page_struct_from_list_head(area->free_list.next));
-	log_debug("alloc_address: 0x%016lx", alloc_address);
-	return TO_HHDM(alloc_address);
+	area->n_free--;
+	return TO_HHDM(get_phys_addr_from_page_struct(page));
 }
 
-void bb_free(uint64_t address){
-	page_t *page = pfndb.base_page + (FROM_HHDM(address) >> 12U);	
 
-	//cant free non root page or already free page
-	//so we bounce when page is non_root or already free
-	if((page->flags & FREE_FLAG) == 1  || (page->flags & ROOT_FLAG) == 0){
-		panic("freeing non-freeable address - either non root page or already free");
+void bb_free(uint64_t vaddress){
+	//coalese blocks with buddies if applicable
+	page_t *base_page = pfndb.base_page + (FROM_HHDM(vaddress) >> 12U);
+	//get the order from here now i need to check if they coalese...
+	page_t *page = base_page;
+	while(page <= pfndb.base_page + pfndb.total_pages){
+		page = page + (1 << base_page->order);		
+		if(page->order == base_page->order && page->flags & FREE_FLAG && page->flags & ROOT_FLAG){
+			//this doesnt remove the flag?
+			page->flags = page->flags &= ~ROOT_FLAG;	
+			base_page->order++;
+			list_head_remove(&page->siblings);
+		} else {
+			break;
+		}
 	}
 
-	page->flags = FREE_FLAG | ROOT_FLAG;
-	list_head_insert_after(&page->siblings, &buddy_instance.free_area[page->order].free_list);
+	bb_area_t *area = &buddy_instance.free_area[base_page->order];
+	list_head_insert_after(&base_page->siblings, &area->free_list);
+	area->n_free++;
 }
-
-
